@@ -11,10 +11,19 @@ class GuardiaoIp
   /** @var array Lista de IPs autorizados a usar APIs da I2BR, não inclua IP de terceiros, há outro lugar pra isso */
   public const LISTA_BRANCA = [];
 
-  /** Retorna o IP de quem fez a requisição HTTP */
-  private static function getIp(): string
+  /** @var bool Padrão de $confiarProxy. Use true somente se o proxy reverso sobrescrever o header X-Real-IP */
+  public const CONFIAR_PROXY = false;
+
+  /**
+   * Retorna o IP de quem fez a requisição HTTP.
+   * @param bool|null $confiarProxy true = usa o header X-Real-IP (só use se o proxy reverso sobrescrever esse header), false = usa somente REMOTE_ADDR, null = usa CONFIAR_PROXY.
+   * @return string
+   */
+  private static function getIp(?bool $confiarProxy = null): string
   {
-    return $_SERVER['HTTP_X_REAL_IP'] ?? $_SERVER['REMOTE_ADDR'];
+    $confiarProxy = $confiarProxy ?? static::CONFIAR_PROXY;
+    if ($confiarProxy && !empty($_SERVER['HTTP_X_REAL_IP'])) return $_SERVER['HTTP_X_REAL_IP'];
+    return $_SERVER['REMOTE_ADDR'];
   }
 
   /**
@@ -75,11 +84,12 @@ class GuardiaoIp
    * @param string|null $ip Endereço de IP pra ser testado, null = detectar e usar o endereço atual.
    * @param string[]|null $ipsConfiaveis Endereços IP permitidos.
    * @param bool $incluirListaBranca Os endereços IP confiaveis contidos em LISTA_BRANCA serão considerados.
+   * @param bool|null $confiarProxy Se true, o IP detectado (quando $ip = null) virá do header HTTP_X_REAL_IP. null = usa CONFIAR_PROXY.
    * @return bool true = aprovado, false = reprovado
    */
-  public static function testarIp(?string $ip = null, ?array $ipsConfiaveis = [], bool $incluirListaBranca = true): bool
+  public static function testarIp(?string $ip = null, ?array $ipsConfiaveis = [], bool $incluirListaBranca = true, ?bool $confiarProxy = null):bool
   {
-    $ip = $ip ?: self::getIp();
+    $ip = $ip ?: self::getIp($confiarProxy);
     if (!$ipsConfiaveis) $ipsConfiaveis = array();
     if ($incluirListaBranca) $ipsConfiaveis = array_merge($ipsConfiaveis, static::LISTA_BRANCA);
     foreach ($ipsConfiaveis as $i) {
@@ -92,12 +102,14 @@ class GuardiaoIp
    * Emite uma mensagem de erro em JSON caso o IP do cliente não esteja na lista branca.
    * @param string|null $ip Endereço de IP pra ser testado. null = detectar e usar o endereço atual.
    * @param string[]|null $ipsConfiaveis Endereços IP permitidos, null para usar a lista branca padrão.
+   * @param bool $incluirListaBranca Os endereços IP confiaveis contidos em LISTA_BRANCA serão considerados.
+   * @param bool|null $confiarProxy Se true, o IP detectado (quando $ip = null) virá do header HTTP_X_REAL_IP. null = usa CONFIAR_PROXY.
    * @return void|no-return Caso o IP seja desautorizado emite um erro HTTP 401 com uma mensagem em JSON.
    */
-  public static function validarIp(?string $ip = null, ?array $ipsConfiaveis = [], bool $incluirListaBranca = true): void
+  public static function validarIp(?string $ip = null, ?array $ipsConfiaveis = [], bool $incluirListaBranca = true, ?bool $confiarProxy = null):void
   {
-    if (!self::testarIp($ip, $ipsConfiaveis, $incluirListaBranca)) {
-      HttpHelper::erroJson(401, "IP desautorizado", 1, ['ip' => self::getIp()]);
+    if (!self::testarIp($ip, $ipsConfiaveis, $incluirListaBranca, $confiarProxy)) {
+      HttpHelper::erroJson(401, "IP desautorizado", 1, ['ip' => self::getIp($confiarProxy)]);
     }
   }
 }
