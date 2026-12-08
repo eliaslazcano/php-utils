@@ -81,7 +81,7 @@ class GuardiaoIp
   {
     $ip = $ip ?: self::getIp();
     if (!$ipsConfiaveis) $ipsConfiaveis = array();
-    if ($incluirListaBranca) $ipsConfiaveis += static::LISTA_BRANCA;
+    if ($incluirListaBranca) $ipsConfiaveis = array_merge($ipsConfiaveis, static::LISTA_BRANCA);
     foreach ($ipsConfiaveis as $i) {
       if (self::verificarCorrespondencia($ip, $i)) return true;
     }
