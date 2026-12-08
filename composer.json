@@ -3,7 +3,7 @@
   "type": "library",
   "license": "MIT",
   "description": "Biblioteca de helpers para simplificar comandos rotineiros do PHP",
-  "version": "1.4.5",
+  "version": "1.4.6",
   "autoload": {
     "psr-4": {
       "Eliaslazcano\\Helpers\\": "src/"
@@ -24,5 +24,8 @@
     "ext-mbstring": "*",
     "ext-pdo": "*",
     "ext-fileinfo": "*"
+  },
+  "suggest": {
+    "ext-imagick": "Necessária para GdUtils::tratarAssinaturaAdaptativa()"
   }
 }
