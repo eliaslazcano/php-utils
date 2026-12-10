@@ -24,4 +24,19 @@ Confira com `php -m | grep imagick`.
 ```
 composer require aws/aws-sdk-php
 ```
-A extensão `intl` é recomendada para `S3Bucket::criarUrlPreAssinada()` normalizar acentos do nome de download.
+
+### Intl — `S3Bucket::criarUrlPreAssinada()` (recomendada)
+Normaliza acentos do nome de download. Sem ela o método funciona, mas nomes com acentos em forma decomposta
+(comum em arquivos vindos de Mac) podem perder letras no nome sem acentos.
+
+Na imagem Docker oficial do PHP (base Debian), adicione ao Dockerfile:
+```
+apt-get update
+apt-get install -y --no-install-recommends libicu-dev
+docker-php-ext-install intl
+```
+Em imagens Alpine, troque o `apt-get` por `apk add --no-cache icu-dev`.
+
+No XAMPP (Windows), remova o `;` da linha `;extension=intl` no `php.ini` e reinicie o Apache.
+
+Confira com `php -m | grep intl`.
