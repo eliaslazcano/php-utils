@@ -634,4 +634,240 @@ class GdUtils
     imagedestroy($assinaturaTransparente);
     return $retorno;
   }
+
+  /**
+   * Versao adaptativa do tratamento de assinaturas/rubricas, indicada para FOTOGRAFIAS de papel (fundo cinza, sombras,
+   * iluminacao irregular). Em vez de comparar com "branco puro" (como faz tratarAssinatura), estima a cor do papel em
+   * cada regiao da foto, normaliza a imagem por ela e transforma a "escuridao" do traco em transparencia suave.
+   * Exige a extensao Imagick. O recorte final ja e feito ao redor do traco.
+   *
+   * Instalacao do Imagick (imagem Docker oficial do PHP, base Debian), ver README:
+   *   apt-get update
+   *   apt-get install -y --no-install-recommends libmagickwand-dev
+   *   pecl install imagick
+   *   docker-php-ext-enable imagick
+   *
+   * @param string $imagemStr Imagem em string binaria.
+   * @param bool $base64URI Retorna a foto em formato URI base64.
+   * @param array|null $corTinta Cor [R, G, B] (0 a 255) para forcar no traco. Se null, preserva a cor real da caneta.
+   * @param float $sensibilidade Maior que 0. Acima de 1 captura tracos mais fracos (mas pode manter ruido), abaixo de 1 e mais rigoroso.
+   * @param int $limitePixels Maximo de pixels permitidos na imagem pra evitar alto consumo de RAM. Default: 16777216 (4096x4096) (16MB).
+   * @return string Imagem PNG com canal alfa em string.
+   * @throws Exception
+   */
+  public static function tratarAssinaturaAdaptativa(string $imagemStr, bool $base64URI = false, ?array $corTinta = null, float $sensibilidade = 1.0, int $limitePixels = 16777216): string
+  {
+    if (!extension_loaded('imagick')) throw new Exception('A extensão Imagick é necessária para o tratamento adaptativo de assinaturas. Veja como instalar no README de eliaslazcano/helpers.');
+    $faltando = [];
+    foreach ([
+      'readImageBlob', 'setIteratorIndex', 'setImageBackgroundColor', 'mergeImageLayers', 'resizeImage', 'blurImage',
+      'compositeImage', 'negateImage', 'transformImageColorspace', 'levelImage', 'getImageHistogram', 'setImageDepth',
+      'setImageAlphaChannel', 'trimImage', 'getImagePage', 'cropImage', 'setImagePage', 'setImageFormat', 'getImageBlob',
+    ] as $metodo) {
+      if (!method_exists(\Imagick::class, $metodo)) $faltando[] = "Imagick::$metodo()";
+    }
+    foreach ([
+      'LAYERMETHOD_FLATTEN', 'COMPOSITE_LIGHTEN', 'COMPOSITE_PLUS', 'COLORSPACE_GRAY', 'COLORSPACE_SRGB', 'FILTER_BOX',
+      'FILTER_TRIANGLE', 'ALPHACHANNEL_SET', 'COLOR_RED',
+    ] as $constante) {
+      if (!defined("Imagick::$constante")) $faltando[] = "Imagick::$constante";
+    }
+    if (!defined('Imagick::COMPOSITE_COPYALPHA') && !defined('Imagick::COMPOSITE_COPYOPACITY')) {
+      $faltando[] = 'Imagick::COMPOSITE_COPYALPHA ou Imagick::COMPOSITE_COPYOPACITY';
+    }
+    if ($faltando) throw new Exception('A versão do Imagick instalada não oferece: ' . implode(', ', $faltando) . '.');
+    if ($sensibilidade <= 0) throw new Exception('A sensibilidade deve ser maior que zero.');
+    if ($corTinta !== null) {
+      if (count($corTinta) !== 3) throw new Exception('A cor da tinta deve ser informada como [R, G, B].');
+      $corTinta = array_map('intval', array_values($corTinta));
+      foreach ($corTinta as $canal) {
+        if ($canal < 0 || $canal > 255) throw new Exception('Cada canal da cor da tinta deve estar entre 0 e 255.');
+      }
+    }
+
+    $imagemInfo = @getimagesizefromstring($imagemStr);
+    if (empty($imagemInfo[0]) || empty($imagemInfo[1])) throw new Exception('Não foi possível inspecionar a imagem de assinatura.');
+    $totalPixels = $imagemInfo[0] * $imagemInfo[1];
+    if ($totalPixels >= $limitePixels) throw new Exception('A quantidade de pixels da imagem excede o limite permitido.');
+
+    $imagem = $fundo = $mascara = $cor = null;
+    try {
+      $imagem = new \Imagick();
+      $imagem->readImageBlob($imagemStr);
+      $imagem->setIteratorIndex(0); // Formatos com varios quadros (ex. GIF): usa o primeiro.
+      $imagem->setImageBackgroundColor('white');
+      $achatada = $imagem->mergeImageLayers(\Imagick::LAYERMETHOD_FLATTEN); // Achata a transparencia sobre o branco.
+      $imagem->clear();
+      $imagem = $achatada;
+      // Remove o canal alfa das imagens de trabalho. No ImageMagick 7, negateImage() com o canal padrao tambem inverte o
+      // alfa: um alfa opaco viraria transparente e a mascara (COPYALPHA) apagaria toda a assinatura.
+      if (defined('Imagick::ALPHACHANNEL_OFF')) $imagem->setImageAlphaChannel(\Imagick::ALPHACHANNEL_OFF);
+      elseif (defined('Imagick::ALPHACHANNEL_DEACTIVATE')) $imagem->setImageAlphaChannel(\Imagick::ALPHACHANNEL_DEACTIVATE);
+      $largura = $imagem->getImageWidth();
+      $altura = $imagem->getImageHeight();
+
+      // Normaliza (correcao aditiva): imagem + (branco - papel estimado). O papel fica ~branco em qualquer regiao,
+      // mesmo escurecida, e o traco mantem a sua cor. Usa so negate + PLUS, presentes em qualquer versao do Imagick.
+      $fundo = self::estimarFundoImagick($imagem, $largura, $altura);
+      $fundo->negateImage(false);
+      $imagem->compositeImage($fundo, \Imagick::COMPOSITE_PLUS, 0, 0);
+      $fundo->clear();
+      $fundo = null;
+
+      // Mascara de "escuridao": papel = preto (0), traco = claro (1).
+      $mascara = clone $imagem;
+      $mascara->transformImageColorspace(\Imagick::COLORSPACE_GRAY);
+      $mascara->negateImage(false);
+      [$piso, $teto] = self::calcularLimiaresAssinaturaImagick($mascara, $sensibilidade);
+      $quantum = (float)\Imagick::getQuantumRange()['quantumRangeLong'];
+      $mascara->levelImage($piso * $quantum, 1.0, $teto * $quantum); // Rampa linear: abaixo do piso = transparente, acima do teto = opaco.
+
+      if (method_exists($mascara, 'getImageRange')) {
+        $intervalo = $mascara->getImageRange();
+        if (($intervalo['maxima'] ?? 0) <= 0) throw new Exception('Não foi encontrado nenhum traço de assinatura na imagem.');
+      }
+
+      // Cor do traco.
+      if ($corTinta === null) {
+        $cor = $imagem;
+        $imagem = null;
+        // Quando disponivel (Imagick/ImageMagick mais recentes), cada pixel assume a cor do trecho mais escuro da
+        // vizinhanca (a tinta), evitando franjas claras nas bordas do traco. Sem isso o resultado continua valido.
+        if (method_exists($cor, 'morphologyImage') && class_exists('ImagickKernel')) {
+          $cor->morphologyImage(\Imagick::MORPHOLOGY_ERODE, 1, \ImagickKernel::fromBuiltIn(\Imagick::KERNEL_DISK, '1.5'));
+        }
+      } else {
+        $cor = new \Imagick();
+        $cor->newImage($largura, $altura, new \ImagickPixel(sprintf('rgb(%d,%d,%d)', ...$corTinta)));
+      }
+
+      // Aplica a mascara como canal alfa.
+      // ImageMagick 7: COPYALPHA usa a luminosidade como alfa (branco = opaco). ImageMagick 6: COPYOPACITY e invertido.
+      $cor->setImageAlphaChannel(\Imagick::ALPHACHANNEL_SET);
+      if (defined('Imagick::COMPOSITE_COPYALPHA')) {
+        $cor->compositeImage($mascara, \Imagick::COMPOSITE_COPYALPHA, 0, 0);
+      } else {
+        $mascara->negateImage(false);
+        $cor->compositeImage($mascara, \Imagick::COMPOSITE_COPYOPACITY, 0, 0);
+        $mascara->negateImage(false);
+      }
+
+      // Recorta ao redor do traco (mais uma pequena margem), usando a mascara cujo fundo e exatamente preto.
+      $recorte = clone $mascara;
+      $recorte->trimImage(0);
+      $pagina = $recorte->getImagePage(); // x, y = posicao do recorte na imagem original.
+      $tamanho = $recorte->getImageGeometry(); // width, height = tamanho do traco ja aparado.
+      $recorte->clear();
+      $margem = 2;
+      $x = max(0, $pagina['x'] - $margem);
+      $y = max(0, $pagina['y'] - $margem);
+      $w = min($largura, $pagina['x'] + $tamanho['width'] + $margem) - $x;
+      $h = min($altura, $pagina['y'] + $tamanho['height'] + $margem) - $y;
+      if ($w > 0 && $h > 0) $cor->cropImage($w, $h, $x, $y);
+      $cor->setImagePage(0, 0, 0, 0);
+
+      $cor->setImageFormat('png32'); // PNG RGBA garantido.
+      $blob = $cor->getImageBlob();
+    } catch (\ImagickException $e) {
+      throw new Exception('Falha ao tratar a assinatura: ' . $e->getMessage(), 0, $e);
+    } finally {
+      foreach ([$imagem, $fundo, $mascara, $cor] as $recurso) {
+        if ($recurso instanceof \Imagick) $recurso->clear();
+      }
+    }
+
+    return $base64URI ? self::toBase64($blob, 'image/png') : $blob;
+  }
+
+  /**
+   * Estima a cor do papel em cada ponto da foto (mapa do mesmo tamanho da imagem). O traco e fino, entao uma dilatacao
+   * (valor maximo da vizinhanca, por canal) o apaga e deixa so o papel; depois suaviza para acompanhar sombras e gradientes.
+   * @param \Imagick $imagem Imagem colorida sem transparencia.
+   * @param int $largura
+   * @param int $altura
+   * @return \Imagick Mapa do papel, ja ampliado para $largura x $altura.
+   */
+  private static function estimarFundoImagick(\Imagick $imagem, int $largura, int $altura): \Imagick
+  {
+    $ladoTrabalho = 256; // A estimativa e feita em escala reduzida: e muito mais rapido e o papel varia suavemente.
+    $escala = min(1.0, $ladoTrabalho / max($largura, $altura));
+    $fundo = clone $imagem;
+    $fundo->resizeImage(max(1, (int)round($largura * $escala)), max(1, (int)round($altura * $escala)), \Imagick::FILTER_BOX, 1);
+    // Estimativa iterativa so com operacoes antigas e universais do ImageMagick (sem morphology): desfoca e, a cada
+    // rodada, o traco (mais escuro que a vizinhanca) e substituido pelo valor desfocado, enquanto o papel e mantido.
+    $atual = clone $fundo;
+    $atual->blurImage(0, 3);
+    for ($i = 0; $i < 8; $i++) {
+      $clareado = clone $fundo;
+      $clareado->compositeImage($atual, \Imagick::COMPOSITE_LIGHTEN, 0, 0); // max(imagem, estimativa)
+      $clareado->blurImage(0, 3);
+      $atual->clear();
+      $atual = $clareado;
+    }
+    $fundo->clear();
+    $fundo = $atual;
+    $fundo->resizeImage($largura, $altura, \Imagick::FILTER_TRIANGLE, 1);
+    return $fundo;
+  }
+
+  /**
+   * Define automaticamente a rampa de transparencia a partir do histograma de "escuridao" da mascara (Otsu).
+   * @param \Imagick $mascara Mascara em tons de cinza onde 0 = papel e 1 = traco.
+   * @param float $sensibilidade Fator que desloca os limiares (maior = mais tracos fracos sao mantidos).
+   * @return float[] [piso, teto] entre 0 e 1: abaixo do piso o pixel fica transparente, acima do teto fica opaco.
+   */
+  private static function calcularLimiaresAssinaturaImagick(\Imagick $mascara, float $sensibilidade): array
+  {
+    // Histograma em 256 niveis (uma copia em sRGB para garantir R = G = B = intensidade).
+    $copia = clone $mascara;
+    $copia->transformImageColorspace(\Imagick::COLORSPACE_SRGB);
+    $copia->setImageDepth(8);
+    $bins = array_fill(0, 256, 0);
+    foreach ($copia->getImageHistogram() as $pixel) {
+      $nivel = (int)round($pixel->getColorValue(\Imagick::COLOR_RED) * 255);
+      $bins[max(0, min(255, $nivel))] += $pixel->getColorCount();
+    }
+    $copia->clear();
+
+    // Otsu: nivel que maximiza a variancia entre as duas classes (papel x tinta).
+    $total = array_sum($bins);
+    $somaTotal = 0;
+    foreach ($bins as $nivel => $qtd) $somaTotal += $nivel * $qtd;
+    $somaFundo = 0;
+    $pesoFundo = 0;
+    $melhorVariancia = -1.0;
+    $otsu = 128;
+    for ($nivel = 0; $nivel < 256; $nivel++) {
+      $pesoFundo += $bins[$nivel];
+      if ($pesoFundo === 0) continue;
+      $pesoTinta = $total - $pesoFundo;
+      if ($pesoTinta === 0) break;
+      $somaFundo += $nivel * $bins[$nivel];
+      $mediaFundo = $somaFundo / $pesoFundo;
+      $mediaTinta = ($somaTotal - $somaFundo) / $pesoTinta;
+      $variancia = $pesoFundo * $pesoTinta * ($mediaFundo - $mediaTinta) ** 2;
+      if ($variancia > $melhorVariancia) {
+        $melhorVariancia = $variancia;
+        $otsu = $nivel;
+      }
+    }
+
+    // Ruido do papel: nivel que cobre 99% dos pixels classificados como papel (fica abaixo do corte de Otsu).
+    $acumulado = 0;
+    $totalPapel = array_sum(array_slice($bins, 0, $otsu + 1));
+    $ruido = 0;
+    for ($nivel = 0; $nivel <= $otsu; $nivel++) {
+      $acumulado += $bins[$nivel];
+      if ($acumulado >= $totalPapel * 0.99) {
+        $ruido = $nivel;
+        break;
+      }
+    }
+
+    $corte = ($otsu / 255) / $sensibilidade;
+    $piso = max($ruido / 255, 0.03);
+    $piso = min($piso, $corte * 0.8); // O piso nunca deve alcancar o corte, senao nao existiria rampa.
+    $teto = max($corte, $piso + 0.05);
+    return [$piso, min(1.0, $teto)];
+  }
 }
