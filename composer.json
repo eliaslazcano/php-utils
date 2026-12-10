@@ -25,7 +25,12 @@
     "ext-pdo": "*",
     "ext-fileinfo": "*"
   },
+  "require-dev": {
+    "aws/aws-sdk-php": "^3.413"
+  },
   "suggest": {
-    "ext-imagick": "Necessária para GdUtils::tratarAssinaturaAdaptativa()"
+    "ext-imagick": "Necessária para GdUtils::tratarAssinaturaAdaptativa()",
+    "aws/aws-sdk-php": "Necessário para S3Bucket",
+    "ext-intl": "Recomendada para S3Bucket::criarUrlPreAssinada() (normaliza acentos do nome de download)"
   }
 }
